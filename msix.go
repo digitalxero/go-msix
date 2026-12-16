@@ -37,16 +37,17 @@ type Builder interface {
 	Build(ctx context.Context, w io.Writer) error
 }
 
-// NewBuilder creates a new MSIX package builder.
+// NewBuilder creates a new MSIX package builder. To preserve directory paths
+// that may have no files, use [NewBuilderWithDirectoryMarkers].
 func NewBuilder() Builder {
 	return &builder{}
 }
 
-// fileEntry represents a file to be added to the package. The bytes are never held
-// in memory: source is a re-openable handle read lazily during Build.
+// fileEntry holds a lazy payload source or a generated zero-byte marker.
 type fileEntry struct {
 	packagePath string
 	source      fileSource
+	markerPart  string // escaped ZIP name for generated directory markers only
 }
 
 type builder struct {
@@ -58,8 +59,9 @@ type builder struct {
 	applications []Application
 	pkgExts      []PackageExtension
 
-	files   []fileEntry
-	signing Signing
+	files       []fileEntry
+	directories []string // requested leaves, before accounting for payloads
+	signing     Signing
 
 	// tempDir is where compressed spills and reader spills are written. Empty means
 	// the OS default temp dir.
@@ -135,7 +137,8 @@ func (b *builder) Build(ctx context.Context, w io.Writer) error {
 		return err
 	}
 
-	if err := b.validatePayloads(); err != nil {
+	markers, err := b.validatePayloads()
+	if err != nil {
 		return err
 	}
 
@@ -146,6 +149,13 @@ func (b *builder) Build(ctx context.Context, w io.Writer) error {
 
 	if err := errors.Join(validateCoreManifest(m), b.validateReferences(m), validateRegistrationIdentities(m)); err != nil {
 		return err
+	}
+
+	// Markers never satisfy manifest references or mutate the caller's builder.
+	if len(markers) > 0 {
+		build := *b
+		build.files = append(markers, b.files...)
+		b = &build
 	}
 
 	manifestData, err := renderManifest(m)
@@ -285,12 +295,12 @@ func (c *buildCtx) cleanup() {
 func (c *buildCtx) prepareCore(manifestData []byte) (core []*compressedEntry, blockMapBytes []byte, names []string, err error) {
 	var bm []zipFileEntry
 	for _, f := range c.b.sortedFiles() {
-		e, err := c.compress(f.packagePath, f.source, false)
+		e, err := c.preparePayload(f)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("msix: compressing %s: %w", f.packagePath, err)
 		}
 		core = append(core, e)
-		bm = append(bm, e.zipFileEntry())
+		bm = append(bm, e.zipFileEntry(f.packagePath))
 		names = append(names, f.packagePath)
 	}
 
@@ -299,7 +309,7 @@ func (c *buildCtx) prepareCore(manifestData []byte) (core []*compressedEntry, bl
 		return nil, nil, nil, fmt.Errorf("msix: compressing manifest: %w", err)
 	}
 	core = append(core, manifestEntry)
-	bm = append(bm, manifestEntry.zipFileEntry())
+	bm = append(bm, manifestEntry.zipFileEntry(manifestEntry.name))
 	names = append(names, "AppxManifest.xml")
 
 	blockMapBytes, err = marshalBlockMap(bm)

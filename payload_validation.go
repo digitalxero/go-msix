@@ -44,7 +44,9 @@ func (b *builder) addFile(packagePath string, source fileSource) Builder {
 	return b
 }
 
-func (b *builder) validatePayloads() error {
+// validatePayloads checks path ownership and returns the markers needed for
+// this build. The caller's files take precedence over all marker requests.
+func (b *builder) validatePayloads() ([]fileEntry, error) {
 	// CodeIntegrity.cat has a supported authoring path, spelled exactly as the SIP
 	// catalog part name. Other AppxMetadata content is reserved for footprint data.
 	owners := map[string]string{}
@@ -56,24 +58,24 @@ func (b *builder) validatePayloads() error {
 		key := windowsPathKey(f.packagePath)
 		if key == "APPXMETADATA" || strings.HasPrefix(key, "APPXMETADATA/") {
 			if f.packagePath != "AppxMetadata/CodeIntegrity.cat" {
-				return fmt.Errorf("msix: payload %q conflicts with reserved AppxMetadata footprint", f.packagePath)
+				return nil, fmt.Errorf("msix: payload %q conflicts with reserved AppxMetadata footprint", f.packagePath)
 			}
 		}
 		if owner, ok := owners[key]; ok {
-			return fmt.Errorf("msix: payload %q conflicts with %q", f.packagePath, owner)
+			return nil, fmt.Errorf("msix: payload %q conflicts with %q", f.packagePath, owner)
 		}
 		if owner, ok := dirs[key]; ok {
-			return fmt.Errorf("msix: payload %q conflicts with directory required by %q", f.packagePath, owner)
+			return nil, fmt.Errorf("msix: payload %q conflicts with directory required by %q", f.packagePath, owner)
 		}
 		parts := strings.Split(key, "/")
 		for i := 1; i < len(parts); i++ {
 			ancestor := strings.Join(parts[:i], "/")
 			if owner, ok := owners[ancestor]; ok {
-				return fmt.Errorf("msix: payload %q conflicts with ancestor file %q", f.packagePath, owner)
+				return nil, fmt.Errorf("msix: payload %q conflicts with ancestor file %q", f.packagePath, owner)
 			}
 			dirs[ancestor] = f.packagePath
 		}
 		owners[key] = f.packagePath
 	}
-	return nil
+	return b.directoryMarkers(owners, dirs)
 }

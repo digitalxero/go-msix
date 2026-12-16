@@ -84,7 +84,17 @@ func nativePNG(t *testing.T, size int) []byte {
 }
 func nativeBase(t *testing.T, name string) msix.Builder {
 	t.Helper()
-	return msix.NewBuilder().WithIdentity(auditIdentity().WithName(name).Build()).WithProperties(auditProperties().Build()).WithDependencies(msix.NewDependencies().AddTargetDeviceFamily("Windows.Desktop", "10.0.19645.0", "10.0.26100.0").Build()).AddFileFromBytes("logo.png", nativePNG(t, 50)).AddFileFromBytes("large.png", nativePNG(t, 150)).AddFileFromBytes("small.png", nativePNG(t, 44))
+	return configureNativeBase(t, name, msix.NewBuilder())
+}
+func configureNativeBase(t *testing.T, name string, b msix.Builder) msix.Builder {
+	t.Helper()
+	return b.WithIdentity(auditIdentity().WithName(name).Build()).
+		WithProperties(auditProperties().Build()).
+		WithDependencies(msix.NewDependencies().
+			AddTargetDeviceFamily("Windows.Desktop", "10.0.19645.0", "10.0.26100.0").Build()).
+		AddFileFromBytes("logo.png", nativePNG(t, 50)).
+		AddFileFromBytes("large.png", nativePNG(t, 150)).
+		AddFileFromBytes("small.png", nativePNG(t, 44))
 }
 func nativeVisual() msix.VisualElements {
 	return msix.NewVisualElements().WithDisplayName("Audit").WithDescription("Audit native validation").WithBackgroundColor("transparent").WithSquare150x150Logo("large.png").WithSquare44x44Logo("small.png").Build()
@@ -222,6 +232,40 @@ func nativePowerShell(t *testing.T, script string, args ...string) string {
 	return string(out)
 }
 
+// This SDK check needs no trust-store changes. Deployment is checked separately
+// in TestAuditDeploymentWindows against the installed package.
+func TestDirectoryMarkersSDKWindows(t *testing.T) {
+	tool := nativeTool(t, "makeappx")
+	b := configureNativeBase(t, "Audit.Directories", msix.NewBuilderWithDirectoryMarkers("Data/Empty Leaf")).
+		WithProperties(auditProperties().WithFramework(true).WithAllowExecution(false).Build()).
+		AddResource(msix.NewResource().WithLanguage("en-us").Build())
+	data, err := auditBuild(b)
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	pkg := filepath.Join(dir, "original.msix")
+	require.NoError(t, os.WriteFile(pkg, data, 0600))
+	unpacked := filepath.Join(dir, "unpacked")
+	out, err := exec.Command(tool, "unpack", "/p", pkg, "/d", unpacked, "/o").CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	marker, err := os.ReadFile(filepath.Join(unpacked, "Data", "Empty Leaf", markerName))
+	require.NoError(t, err)
+	assert.Empty(t, marker)
+
+	// Give MakeAppx a genuinely empty sibling as an independent control.
+	require.NoError(t, os.Mkdir(filepath.Join(unpacked, "Data", "Bare"), 0755))
+	repacked := filepath.Join(dir, "sdk.msix")
+	out, err = exec.Command(tool, "pack", "/d", unpacked, "/p", repacked, "/o").CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	sdkData, err := os.ReadFile(repacked)
+	require.NoError(t, err)
+	files := unzip(t, sdkData)
+	require.Contains(t, files, "Data/Empty%20Leaf/"+markerName)
+	for name := range files {
+		assert.False(t, strings.HasPrefix(name, "Data/Bare/"), name)
+	}
+}
+
 // Native deployment is opt-in locally and mandatory in its dedicated CI job.
 // SDK/XML success is deliberately separate from trust, registration, and launch.
 func TestAuditDeploymentWindows(t *testing.T) {
@@ -263,7 +307,15 @@ func TestAuditDeploymentWindows(t *testing.T) {
 	result := filepath.Join(dir, "shortcut-args.txt")
 	shortcut := msix.NewShortcut().WithFile(`$(Desktop)\` + shortcutName).WithIcon("app.exe").WithArguments(`--audit-output "` + result + `" "A & B"`).WithDisplayName("go-msix Audit shortcut").Build()
 	signing := msix.NewSigning().WithCertificate(leaf).WithPrivateKey(leafKey).WithCertChain(root).Build()
-	b := nativeBase(t, id).WithSigning(signing).WithCapabilities(msix.NewCapabilities().AddRestricted("runFullTrust").AddRestricted("packagedServices").AddRestricted("localSystemServices").Build()).AddResource(msix.NewResource().WithLanguage("en-us").Build()).AddFileFromBytes("app.exe", payload).AddApplication(nativeApp("App", shortcut, msix.NewProtocol().WithName(protocol).WithDisplayName("Audit protocol").Build())).AddFileFromBytes("service.exe", payload).AddApplication(msix.NewApplication().WithID("Service").WithExecutable("service.exe").WithEntryPoint("Windows.FullTrustApplication").WithVisualElements(nativeVisual()).AddExtension(msix.NewService().WithName(serviceName).WithStartupType("manual").WithStartAccount("localSystem").Build()).Build())
+	b := configureNativeBase(t, id, msix.NewBuilderWithDirectoryMarkers("Data", `Data\Empty Leaf`, "Data/Used")).
+		AddFileFromBytes("Data/Used/item.txt", []byte("user payload")).
+		WithSigning(signing).
+		WithCapabilities(msix.NewCapabilities().AddRestricted("runFullTrust").AddRestricted("packagedServices").AddRestricted("localSystemServices").Build()).
+		AddResource(msix.NewResource().WithLanguage("en-us").Build()).
+		AddFileFromBytes("app.exe", payload).
+		AddApplication(nativeApp("App", shortcut, msix.NewProtocol().WithName(protocol).WithDisplayName("Audit protocol").Build())).
+		AddFileFromBytes("service.exe", payload).
+		AddApplication(msix.NewApplication().WithID("Service").WithExecutable("service.exe").WithEntryPoint("Windows.FullTrustApplication").WithVisualElements(nativeVisual()).AddExtension(msix.NewService().WithName(serviceName).WithStartupType("manual").WithStartAccount("localSystem").Build()).Build())
 	data, err := auditBuild(b)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "signed.msix"), data, 0600))
@@ -302,6 +354,21 @@ try {
  if (-not $pkg) {throw 'package missing after deployment'}
  Write-Host ("Native launch identity/session: "+[Security.Principal.WindowsIdentity]::GetCurrent().Name+" / "+(Get-Process -Id $PID).SessionId)
  $failures=@()
+ try {
+ $data=Join-Path $pkg.InstallLocation 'Data'
+ $emptyDir=Join-Path $data 'Empty Leaf'
+ if (-not (Test-Path -LiteralPath $emptyDir -PathType Container)) {throw 'missing installed directory'}
+ $items=@(Get-ChildItem -LiteralPath $emptyDir)
+ $marker='MSIXPackagingToolGeneratedFile.txt'
+ if ($items.Count -ne 1 -or $items[0].PSIsContainer -or $items[0].Name -cne $marker -or $items[0].Length -ne 0) {
+   throw 'expected one visible zero-byte marker in the installed leaf'
+ }
+ if ((Test-Path -LiteralPath (Join-Path $data $marker)) -or (Test-Path -LiteralPath (Join-Path $data "Used\$marker"))) {
+   throw 'unexpected marker in a parent or populated directory'
+ }
+ if ((Get-Content -Raw -LiteralPath (Join-Path $data 'Used\item.txt')) -cne 'user payload') {throw 'installed user payload changed'}
+ Write-Host ("PASS: installed directory and zero-byte marker at "+$items[0].FullName)
+ } catch { $failures += "directories: $($_.Exception.Message)"; Write-Host $failures[-1] }
  try {
  $path=Join-Path ([Environment]::GetFolderPath('Desktop')) $shortcutName
  if (-not (Test-Path $path)) {throw "shortcut missing: $path"}

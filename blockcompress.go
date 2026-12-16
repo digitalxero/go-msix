@@ -232,10 +232,10 @@ func storeStreaming(name string, rc io.Reader, first []byte, tempDir string) (*c
 	}, nil
 }
 
-// zipFileEntry converts the entry into the metadata shape consumed by the block map.
-func (e *compressedEntry) zipFileEntry() zipFileEntry {
+// zipFileEntry uses the logical path even if the ZIP part name is escaped.
+func (e *compressedEntry) zipFileEntry(packagePath string) zipFileEntry {
 	return zipFileEntry{
-		Name:    e.name,
+		Name:    packagePath,
 		Size:    e.uncompressedSize,
 		LfhSize: e.lfhSize,
 		Blocks:  e.blocks,

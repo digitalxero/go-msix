@@ -1,15 +1,20 @@
 name: Test & Release
 
 on:
+  pull_request:
   push:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: MSIX SDK integration
+    # The SDK builds Xerces as C++14. Ubuntu 26.04's ICU headers require C++17.
+    runs-on: ubuntu-24.04
+    env:
+      MSIX_SDK_REVISION: 25a65f5c1690930813bcc10cdf1d59fa865f2bb1
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,30 +27,35 @@ jobs:
       - name: Run unit tests
         run: go test -v ./...
 
-      - name: Cache makemsix binary
+      - name: Cache makemsix and its runtime library
         id: cache-makemsix
         uses: actions/cache@v4
         with:
-          path: ~/.local/bin/makemsix
-          key: makemsix-linux-v1
+          path: ~/.cache/go-msix-sdk
+          key: makemsix-ubuntu-24.04-${{ runner.arch }}-${{ env.MSIX_SDK_REVISION }}
 
       - name: Build makemsix
         if: steps.cache-makemsix.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update && sudo apt-get install -y cmake git-lfs
-          git clone https://github.com/microsoft/msix-packaging.git /tmp/msix-packaging
-          cd /tmp/msix-packaging
-          git lfs pull
-          ./makelinux.sh --pack --skip-tests
-          mkdir -p ~/.local/bin
-          cp .vs/bin/makemsix ~/.local/bin/makemsix
+          sudo apt-get update && sudo apt-get install -y libicu-dev
+          git init "$RUNNER_TEMP/msix-packaging"
+          cd "$RUNNER_TEMP/msix-packaging"
+          git fetch --depth 1 https://github.com/microsoft/msix-packaging.git "$MSIX_SDK_REVISION"
+          GIT_LFS_SKIP_SMUDGE=1 git checkout --detach FETCH_HEAD
+          MAKEFLAGS=-j4 ./makelinux.sh --pack --skip-tests --skip-samples
+          install -D -t "$HOME/.cache/go-msix-sdk" .vs/bin/makemsix .vs/lib/libmsix.so
 
       - name: Run integration tests
-        env:
-          MAKEMSIX_PATH: ~/.local/bin/makemsix
-        run: go test -tags integration -v ./...
+        run: |
+          export MAKEMSIX_PATH="$HOME/.cache/go-msix-sdk/makemsix"
+          export LD_LIBRARY_PATH="$HOME/.cache/go-msix-sdk:${LD_LIBRARY_PATH:-}"
+          test -x "$MAKEMSIX_PATH"
+          go test -tags integration -count=1 -v ./...
 
   release:
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     needs: test
     steps:
