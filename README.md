@@ -66,6 +66,7 @@ func main() {
 			WithEntryPoint("Windows.FullTrustApplication").
 			WithVisualElements(msix.NewVisualElements().
 				WithDisplayName("My App").
+				WithDescription("My desktop application").
 				WithBackgroundColor("#464646").
 				WithSquare150x150Logo(`Assets\Square150x150Logo.png`).
 				WithSquare44x44Logo(`Assets\Square44x44Logo.png`).
@@ -145,6 +146,34 @@ b.AddFileSource("big.dat", func() (io.ReadCloser, error) {
 	return os.Open("/path/to/big.dat")
 })
 ```
+
+### Preserve directory paths with visible markers
+
+Use `NewBuilderWithDirectoryMarkers` in place of `NewBuilder` only when a
+directory must exist in the installed package even if it has no payload files.
+Pass package paths, then configure the manifest and add files as usual.
+
+```go
+dirs := []string{"Data", "Data/Empty", "Data/Defaults"}
+b := msix.NewBuilderWithDirectoryMarkers(dirs...)
+b.AddFileFromBytes("Data/Defaults/settings.json", []byte(`{}`))
+// Configure identity, properties, dependencies and applications as above.
+err := b.Build(ctx, output)
+```
+
+Here `Build` adds just `Data/Empty/MSIXPackagingToolGeneratedFile.txt`.
+It is a **visible, zero-byte file** following the
+[MSIX Packaging Tool convention](https://www.tmurgent.com/TmBlog/?p=3117).
+Windows [packages payload files](https://learn.microsoft.com/en-us/windows/win32/api/appxpackaging/nf-appxpackaging-iappxpackagewriter-addpayloadfile)
+and their paths. The resulting directory contains the marker and has the usual
+[package write restrictions](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes#installation).
+
+- Existing files and deeper directories already provide their parents. A caller's
+  file with the marker name keeps its contents and spelling.
+- Both slash styles and one trailing separator are accepted. Duplicate requests
+  share one path, using the lexicographically first spelling after normalization.
+- `Build` reports invalid paths, reserved names and conflicts with files before
+  writing the package. `NewBuilder()` never adds markers.
 
 ### Application extensions
 

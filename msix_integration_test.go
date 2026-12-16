@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"sort"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // findMakemsixPack returns the path to a makemsix binary capable of packing, or skips the test.
@@ -365,6 +367,44 @@ func TestIntegration_PackageWithSubdirectories(t *testing.T) {
 	verifyUnpack(t, makemsixUnpack, goBytes, payloads)
 }
 
+func TestIntegration_DirectoryMarkers(t *testing.T) {
+	pack, unpack := findMakemsixPack(t), findMakemsixUnpack(t)
+	b := configureSimpleBuilder(NewBuilderWithDirectoryMarkers(
+		"Data", "Data/Empty", `Data\Café + 100%\`, "assets", "Data/Used",
+	))
+	payloads := map[string][]byte{
+		"App.exe":                       []byte("MZ"),
+		"Assets/required.scale-100.png": []byte("logo"),
+		"Data/Used/file.bin":            []byte("user data"),
+	}
+	for name, body := range payloads {
+		b.AddFileFromBytes(name, body)
+	}
+	var out bytes.Buffer
+	require.NoError(t, b.Build(context.Background(), &out))
+	files := extractZipContents(t, out.Bytes())
+
+	// Pack real marker files with the SDK, alongside a truly empty control
+	// directory. Only paths with files should survive the round trip.
+	input := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(input, "Unrequested", "Empty"), 0755))
+	writeTestFile(t, input, "AppxManifest.xml", files["AppxManifest.xml"])
+	payloads["Data/Empty/MSIXPackagingToolGeneratedFile.txt"] = nil
+	payloads["Data/Café + 100%/MSIXPackagingToolGeneratedFile.txt"] = nil
+	for name, body := range payloads {
+		writeTestFile(t, input, name, body)
+	}
+	refPath := filepath.Join(t.TempDir(), "sdk.msix")
+	runMakemsix(t, pack, "pack", "-d", input, "-p", refPath)
+	refData, err := os.ReadFile(refPath)
+	require.NoError(t, err)
+	ref := extractZipContents(t, refData)
+	compareFileInventory(t, files, ref)
+	compareBlockMaps(t, files["AppxBlockMap.xml"], ref["AppxBlockMap.xml"])
+	compareContentTypes(t, files["[Content_Types].xml"], ref["[Content_Types].xml"])
+	verifyUnpack(t, unpack, out.Bytes(), payloads)
+}
+
 func TestIntegration_LargeFileMultiBlock(t *testing.T) {
 	makemsixPack := findMakemsixPack(t)
 	makemsixUnpack := findMakemsixUnpack(t)
@@ -442,7 +482,11 @@ func TestIntegration_UnpackValidation(t *testing.T) {
 
 // simpleBuilder returns a Builder with a minimal valid manifest for integration testing.
 func simpleBuilder() Builder {
-	return NewBuilder().
+	return configureSimpleBuilder(NewBuilder())
+}
+
+func configureSimpleBuilder(b Builder) Builder {
+	return b.
 		WithIdentity(NewIdentity().
 			WithName("Integration.TestApp").
 			WithVersion("1.0.0.0").

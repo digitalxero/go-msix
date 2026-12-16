@@ -38,23 +38,45 @@ func TestSignedPackageAuthenticode(t *testing.T) {
 }
 
 func TestSignedPackageDigests(t *testing.T) {
-	for _, catalog := range []bool{false, true} {
-		name := "without catalog"
-		if catalog {
-			name = "with catalog"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		catalog bool
+		marker  bool
+	}{
+		{name: "without catalog"},
+		{name: "with catalog", catalog: true},
+		{name: "with directory marker", marker: true},
+		{name: "with catalog and directory marker", catalog: true, marker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			cert, key := testSelfSignedCert(t)
-			b := goldenBaseBuilder().
-				AddFileFromBytes("App.exe", goldenPattern(200*1024)).
+			var b Builder
+			if tc.marker {
+				b = NewBuilderWithDirectoryMarkers("Data/Empty Leaf").
+					WithIdentity(NewIdentity().WithName("Golden.App").WithVersion("1.2.3.4").
+						WithPublisher("CN=Golden").WithProcessorArchitecture("x64").Build()).
+					WithProperties(NewProperties().WithFramework(true).WithAllowExecution(true).
+						WithDisplayName("Golden").WithPublisherDisplayName("Golden").WithLogo("logo.png").Build()).
+					WithDependencies(NewDependencies().
+						AddTargetDeviceFamily("Windows.Desktop", "10.0.17763.0", "10.0.22621.0").Build()).
+					AddResource(NewResource().WithLanguage("en-us").Build()).
+					AddFileFromBytes("logo.png", []byte("logo"))
+			} else {
+				b = goldenBaseBuilder()
+			}
+			b.AddFileFromBytes("App.exe", goldenPattern(200*1024)).
 				WithSigning(NewSigning().WithCertificate(cert).WithPrivateKey(key).Build())
-			if catalog {
+			if tc.catalog {
 				b.AddFileFromBytes("AppxMetadata/CodeIntegrity.cat", goldenPattern(100*1024))
 			}
 			var buf bytes.Buffer
 			require.NoError(t, b.Build(context.Background(), &buf))
 
 			parts := unzipAll(t, buf.Bytes())
+			if tc.marker {
+				require.Contains(t, parts, "Data/Empty%20Leaf/MSIXPackagingToolGeneratedFile.txt")
+				require.Contains(t, string(parts["AppxBlockMap.xml"]), `Data\Empty Leaf\MSIXPackagingToolGeneratedFile.txt`)
+			}
 			blob := appxSignatureDigests(t, parts["AppxSignature.p7x"])
 			r, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 			require.NoError(t, err)
@@ -112,7 +134,7 @@ func TestSignedPackageDigests(t *testing.T) {
 				"AXCT": sha256.Sum256(parts["[Content_Types].xml"]),
 				"AXBM": sha256.Sum256(parts["AppxBlockMap.xml"]),
 			}
-			if catalog {
+			if tc.catalog {
 				expected["AXCI"] = sha256.Sum256(parts["AppxMetadata/CodeIntegrity.cat"])
 			}
 			require.Len(t, blob, 4+36*len(expected))

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"go/version"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -103,14 +105,27 @@ var goldenUnsignedHashes = map[string]string{
 	"subdirs_empty": "272d44dbc0c2449fdc290cffdc06986b6a961396142831c1bc661048f4cb7326",
 }
 
+// Go 1.27 changed compress/flate output and hence compressed block sizes.
+// Captured from the unmodified 4ffbc135 writer with Go 1.27.2, .4 and .5.
+// Each toolchain must match its own baseline exactly.
+var goldenUnsignedHashesGo127 = map[string]string{
+	"single":        "1f07b3ff8a8a8cacba92d4d5dc37b19e06230d534bf53ce6648437b8b5590022",
+	"multiblock":    "afd6e2b673c68f3458ddb36e2b147817e3279650f043bc2ddf4c1c84dfe84b19",
+	"subdirs_empty": "1b5e538f1909f3523bfc7f3aab0f52f2d5e56b1410deae451d4e2daafd173762",
+}
+
 // TestUnsignedByteEquality asserts the unsigned package output is byte-identical to
 // the original implementation.
 func TestUnsignedByteEquality(t *testing.T) {
+	hashes := goldenUnsignedHashes
+	if version.Compare(runtime.Version(), "go1.27") >= 0 {
+		hashes = goldenUnsignedHashesGo127
+	}
 	for name, add := range goldenScenarios() {
 		data := goldenBuildUnsigned(t, add)
 		sum := sha256.Sum256(data)
 		got := hex.EncodeToString(sum[:])
-		want, ok := goldenUnsignedHashes[name]
+		want, ok := hashes[name]
 		require.True(t, ok, "no golden hash for scenario %q", name)
 		require.Equal(t, want, got, "scenario %q: unsigned package hash changed (len=%d)", name, len(data))
 	}
